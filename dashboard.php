@@ -1,7 +1,8 @@
 <?php
 $pageTitle = 'Дашборд';
-require_once 'header.php';
+require_once 'config.php';
 require_once 'handle_forms.php';
+require_once 'header.php';
 
 
 $userId = $_SESSION['user_id'];
