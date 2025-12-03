@@ -18,10 +18,15 @@ if (!isset($_SESSION['user_id'])) {
 
 $userId = $_SESSION['user_id'];
 
+// Получаем группы для фильтров
+$groupStmt = $pdo->prepare("SELECT * FROM groups WHERE user_id = ?");
+$groupStmt->execute([$userId]);
+$groups = $groupStmt->fetchAll();
+
 // Получаем домены пользователя
 $stmt = $pdo->prepare("
     SELECT ca.id, ca.domain, ca.zone_id, ca.dns_ip, ca.ssl_mode, ca.always_use_https, 
-           ca.min_tls_version, g.name as group_name, cc.email
+           ca.min_tls_version, ca.domain_status, ca.group_id, g.name as group_name, cc.email
     FROM cloudflare_accounts ca
     JOIN cloudflare_credentials cc ON ca.account_id = cc.id
     LEFT JOIN groups g ON ca.group_id = g.id
@@ -114,6 +119,21 @@ function performOperation($action, $domainId, $params) {
             
         case 'change_tls':
             return changeTLS($domain, $params['min_tls_version'] ?? '');
+            
+        case 'clear_cache':
+            return clearCache($domain);
+            
+        case 'create_page_rule':
+            return createPageRule($domain, $params['rule_type'] ?? '', $params);
+            
+        case 'setup_page_rules':
+            return configureCaching($domain);
+            
+        case 'bot_fight_mode':
+            return setBotFightMode($domain, $params['enable'] ?? false);
+            
+        case 'ai_labyrinth':
+            return setAILabyrinth($domain, $params['enable'] ?? false);
             
         case 'delete_domain':
             return deleteDomainFromMass($domain);
@@ -430,6 +450,579 @@ function changeTLS($domain, $minTlsVersion) {
     }
 }
 
+function clearCache($domain) {
+    global $pdo, $userId;
+    
+    if (!$domain['zone_id']) {
+        return ['success' => false, 'error' => 'Zone ID не найден', 'domain_id' => $domain['id']];
+    }
+    
+    try {
+        $proxies = getProxies($pdo, $userId);
+        
+        logAction($pdo, $userId, "Mass Cache Clear Attempt", "Domain: {$domain['domain']}");
+        
+        // Очищаем весь кеш
+        $result = cloudflareApiRequestDetailed(
+            $pdo,
+            $domain['email'],
+            $domain['api_key'],
+            "zones/{$domain['zone_id']}/purge_cache",
+            'POST',
+            ['purge_everything' => true],
+            $proxies,
+            $userId
+        );
+        
+        if ($result && $result['success']) {
+            logAction($pdo, $userId, "Mass Cache Clear Success", "Domain: {$domain['domain']}");
+            return [
+                'success' => true,
+                'message' => "{$domain['domain']}: Кеш очищен",
+                'domain_id' => $domain['id'],
+                'domain' => $domain['domain']
+            ];
+        } else {
+            $errorMsg = 'Не удалось очистить кеш';
+            if (!empty($result['api_errors'])) {
+                $errors = array_map(function($err) { return $err['message'] ?? 'Unknown error'; }, $result['api_errors']);
+                $errorMsg .= ': ' . implode(', ', $errors);
+            }
+            logAction($pdo, $userId, "Mass Cache Clear Failed", "Domain: {$domain['domain']}, Error: $errorMsg");
+            return ['success' => false, 'error' => $errorMsg, 'domain_id' => $domain['id']];
+        }
+    } catch (Exception $e) {
+        logAction($pdo, $userId, "Mass Cache Clear Exception", "Domain: {$domain['domain']}, Error: " . $e->getMessage());
+        return ['success' => false, 'error' => 'Ошибка API: ' . $e->getMessage(), 'domain_id' => $domain['id']];
+    }
+}
+
+function createPageRule($domain, $ruleType, $customConfig = []) {
+    global $pdo, $userId;
+    
+    if (!$domain['zone_id']) {
+        return ['success' => false, 'error' => 'Zone ID не найден', 'domain_id' => $domain['id']];
+    }
+    
+    try {
+        $proxies = getProxies($pdo, $userId);
+        
+        // Формируем правило в зависимости от типа
+        $rule = null;
+        switch ($ruleType) {
+            case 'cache_everything':
+                $rule = [
+                    'targets' => [[
+                        'target' => 'url',
+                        'constraint' => [
+                            'operator' => 'matches',
+                            'value' => "*{$domain['domain']}/*"
+                        ]
+                    ]],
+                    'actions' => [['id' => 'cache_level', 'value' => 'cache_everything']],
+                    'priority' => 1,
+                    'status' => 'active'
+                ];
+                break;
+            case 'force_https':
+                $rule = [
+                    'targets' => [[
+                        'target' => 'url',
+                        'constraint' => ['operator' => 'matches', 'value' => "http://{$domain['domain']}/*"]
+                    ]],
+                    'actions' => [[
+                        'id' => 'forwarding_url',
+                        'value' => [
+                            'url' => "https://{$domain['domain']}/$1",
+                            'status_code' => 301
+                        ]
+                    ]],
+                    'priority' => 2,
+                    'status' => 'active'
+                ];
+                break;
+            case 'browser_cache_ttl':
+                $ttl = $customConfig['browser_cache_ttl'] ?? 14400; // 4 hours default
+                $rule = [
+                    'targets' => [[
+                        'target' => 'url',
+                        'constraint' => ['operator' => 'matches', 'value' => "*{$domain['domain']}/*"]
+                    ]],
+                    'actions' => [
+                        ['id' => 'cache_level', 'value' => 'cache_everything'],
+                        ['id' => 'browser_cache_ttl', 'value' => $ttl]
+                    ],
+                    'priority' => 1,
+                    'status' => 'active'
+                ];
+                break;
+            case 'security_level':
+                $level = $customConfig['security_level'] ?? 'medium';
+                $rule = [
+                    'targets' => [[
+                        'target' => 'url',
+                        'constraint' => ['operator' => 'matches', 'value' => "*{$domain['domain']}/*"]
+                    ]],
+                    'actions' => [['id' => 'security_level', 'value' => $level]],
+                    'priority' => 1,
+                    'status' => 'active'
+                ];
+                break;
+            case 'custom':
+                // Custom rule from params
+                if (empty($customConfig['url_pattern']) || empty($customConfig['actions'])) {
+                    return ['success' => false, 'error' => 'Custom rule требует url_pattern и actions', 'domain_id' => $domain['id']];
+                }
+                $rule = [
+                    'targets' => [[
+                        'target' => 'url',
+                        'constraint' => [
+                            'operator' => 'matches',
+                            'value' => $customConfig['url_pattern']
+                        ]
+                    ]],
+                    'actions' => $customConfig['actions'],
+                    'priority' => $customConfig['priority'] ?? 1,
+                    'status' => 'active'
+                ];
+                break;
+            default:
+                return ['success' => false, 'error' => 'Неизвестный тип правила', 'domain_id' => $domain['id']];
+        }
+        
+        logAction($pdo, $userId, "Mass Page Rule Attempt", "Domain: {$domain['domain']}, Type: $ruleType, Config: " . json_encode($customConfig));
+        
+        $result = cloudflareApiRequestDetailed(
+            $pdo,
+            $domain['email'],
+            $domain['api_key'],
+            "zones/{$domain['zone_id']}/pagerules",
+            'POST',
+            $rule,
+            $proxies,
+            $userId
+        );
+        
+        if ($result && $result['success']) {
+            logAction($pdo, $userId, "Mass Page Rule Success", "Domain: {$domain['domain']}, Type: $ruleType");
+            return [
+                'success' => true,
+                'message' => "{$domain['domain']}: Page Rule создано ($ruleType)",
+                'domain_id' => $domain['id'],
+                'domain' => $domain['domain']
+            ];
+        } else {
+            $errorMsg = 'Не удалось создать Page Rule';
+            if (!empty($result['api_errors'])) {
+                $errors = array_map(function($err) { return $err['message'] ?? 'Unknown error'; }, $result['api_errors']);
+                $errorMsg .= ': ' . implode(', ', $errors);
+            }
+            logAction($pdo, $userId, "Mass Page Rule Failed", "Domain: {$domain['domain']}, Error: $errorMsg");
+            return ['success' => false, 'error' => $errorMsg, 'domain_id' => $domain['id']];
+        }
+    } catch (Exception $e) {
+        logAction($pdo, $userId, "Mass Page Rule Exception", "Domain: {$domain['domain']}, Error: " . $e->getMessage());
+        return ['success' => false, 'error' => 'Ошибка API: ' . $e->getMessage(), 'domain_id' => $domain['id']];
+    }
+}
+
+function setBotFightMode($domain, $enable) {
+    global $pdo, $userId;
+    
+    if (!$domain['zone_id']) {
+        return ['success' => false, 'error' => 'Zone ID не найден', 'domain_id' => $domain['id']];
+    }
+    
+    try {
+        $proxies = getProxies($pdo, $userId);
+        $enableBool = ($enable === '1' || $enable === 1 || $enable === true || $enable === 'true');
+        
+        // Получаем API токен для аккаунта
+        $accountId = $domain['account_id'] ?? null;
+        if (!$accountId) {
+            return ['success' => false, 'error' => 'Account ID не найден', 'domain_id' => $domain['id'], 'domain' => $domain['domain']];
+        }
+        
+        // Получаем первый доступный токен для этого аккаунта
+        $tokens = listCloudflareApiTokens($pdo, $userId, $accountId);
+        if (empty($tokens)) {
+            return ['success' => false, 'error' => 'API токен не найден для этого аккаунта. Добавьте токен в настройках.', 'domain_id' => $domain['id'], 'domain' => $domain['domain']];
+        }
+        
+        // Используем первый токен
+        $apiToken = $tokens[0]['token'];
+        
+        logAction($pdo, $userId, "Mass Bot Fight Mode Attempt", "Domain: {$domain['domain']}, Enable: " . ($enableBool ? 'yes' : 'no') . ", Using Token: " . substr($apiToken, 0, 10) . '...');
+        
+        $url = "https://api.cloudflare.com/client/v4/zones/{$domain['zone_id']}/bot_management";
+        $payload = json_encode([
+            'fight_mode' => $enableBool,
+            'enable_js' => $enableBool
+        ]);
+        
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'PUT');
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $payload);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
+        
+        // Используем Bearer token для аутентификации
+        $headers = [
+            'Content-Type: application/json',
+            'Content-Length: ' . strlen($payload),
+            'Authorization: Bearer ' . trim($apiToken)
+        ];
+        
+        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+        
+        // Настройка прокси
+        if ($proxies) {
+            $proxy = getRandomProxy($proxies);
+            if ($proxy && preg_match('/^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):(\d+)@([^:@]+):(.+)$/', $proxy, $matches)) {
+                $proxyIp = $matches[1];
+                $proxyPort = $matches[2];
+                $proxyLogin = $matches[3];
+                $proxyPass = $matches[4];
+                
+                curl_setopt($ch, CURLOPT_PROXY, "$proxyIp:$proxyPort");
+                curl_setopt($ch, CURLOPT_PROXYUSERPWD, "$proxyLogin:$proxyPass");
+                curl_setopt($ch, CURLOPT_PROXYTYPE, CURLPROXY_HTTP);
+                
+                logAction($pdo, $userId, "Using Proxy (Bot Fight Mode)", "Proxy: $proxyIp:$proxyPort, Domain: {$domain['domain']}");
+            }
+        }
+        
+        $response = curl_exec($ch);
+        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlError = curl_error($ch);
+        curl_close($ch);
+        
+        if ($curlError) {
+            logAction($pdo, $userId, "Bot Fight Mode cURL Error", "Domain: {$domain['domain']}, Error: $curlError");
+            return [
+                'success' => false,
+                'error' => 'cURL Error: ' . $curlError,
+                'domain_id' => $domain['id'],
+                'domain' => $domain['domain']
+            ];
+        }
+        
+        $result = json_decode($response, true);
+        
+        // Логируем ответ
+        logAction($pdo, $userId, "Bot Fight Mode API Response", 
+            "Domain: {$domain['domain']}, HTTP Code: $httpCode, Success: " . (isset($result['success']) ? ($result['success'] ? 'true' : 'false') : 'unknown') .
+            ", Response: " . substr($response, 0, 500));
+        
+        if ($httpCode === 200 && isset($result['success']) && $result['success']) {
+            logAction($pdo, $userId, "Mass Bot Fight Mode Success", "Domain: {$domain['domain']}, Enabled: " . ($enableBool ? 'yes' : 'no'));
+            
+            return [
+                'success' => true,
+                'message' => "{$domain['domain']}: Bot Fight Mode " . ($enableBool ? 'включен' : 'выключен'),
+                'domain_id' => $domain['id'],
+                'domain' => $domain['domain']
+            ];
+        } else {
+            $errorMsg = 'Не удалось изменить Bot Fight Mode';
+            $errorDetails = [];
+            
+            if (isset($result['errors']) && is_array($result['errors']) && !empty($result['errors'])) {
+                foreach ($result['errors'] as $err) {
+                    if (is_array($err)) {
+                        $errorDetails[] = ($err['message'] ?? '') . ($err['code'] ? ' (code: ' . $err['code'] . ')' : '');
+                    } else {
+                        $errorDetails[] = (string)$err;
+                    }
+                }
+            }
+            
+            if ($httpCode !== 200) {
+                $errorDetails[] = 'HTTP ' . $httpCode;
+            }
+            
+            if (empty($errorDetails)) {
+                $errorDetails[] = 'Неизвестная ошибка API';
+            }
+            
+            $errorMsg .= ': ' . implode(', ', $errorDetails);
+            
+            logAction($pdo, $userId, "Mass Bot Fight Mode Failed", "Domain: {$domain['domain']}, Error: $errorMsg");
+            return [
+                'success' => false,
+                'error' => $errorMsg,
+                'domain_id' => $domain['id'],
+                'domain' => $domain['domain'],
+                'http_code' => $httpCode
+            ];
+        }
+        
+    } catch (Exception $e) {
+        logAction($pdo, $userId, "Mass Bot Fight Mode Exception", "Domain: {$domain['domain']}, Error: " . $e->getMessage());
+        return [
+            'success' => false,
+            'error' => 'Ошибка: ' . $e->getMessage(),
+            'domain_id' => $domain['id'],
+            'domain' => $domain['domain']
+        ];
+    }
+}
+
+function setAILabyrinth($domain, $enable) {
+    global $pdo, $userId;
+    
+    if (!$domain['zone_id']) {
+        return ['success' => false, 'error' => 'Zone ID не найден', 'domain_id' => $domain['id']];
+    }
+    
+    try {
+        $proxies = getProxies($pdo, $userId);
+        $enableBool = ($enable === '1' || $enable === 1 || $enable === true || $enable === 'true');
+        
+        // Получаем API токен для аккаунта
+        $accountId = $domain['account_id'] ?? null;
+        if (!$accountId) {
+            return ['success' => false, 'error' => 'Account ID не найден', 'domain_id' => $domain['id'], 'domain' => $domain['domain']];
+        }
+        
+        // Получаем первый доступный токен для этого аккаунта
+        $tokens = listCloudflareApiTokens($pdo, $userId, $accountId);
+        if (empty($tokens)) {
+            return ['success' => false, 'error' => 'API токен не найден для этого аккаунта. Добавьте токен в настройках.', 'domain_id' => $domain['id'], 'domain' => $domain['domain']];
+        }
+        
+        // Используем первый токен
+        $apiToken = $tokens[0]['token'];
+        
+        logAction($pdo, $userId, "Mass AI Labyrinth Attempt", "Domain: {$domain['domain']}, Enable: " . ($enableBool ? 'yes' : 'no') . ", Using Token: " . substr($apiToken, 0, 10) . '...');
+        
+        $url = "https://api.cloudflare.com/client/v4/zones/{$domain['zone_id']}/bot_management";
+        $crawlerProtectionValue = $enableBool ? 'enabled' : 'disabled';
+        $payload = json_encode(['crawler_protection' => $crawlerProtectionValue]);
+        
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'PUT');
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $payload);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
+        
+        // Используем Bearer token для аутентификации
+        $headers = [
+            'Content-Type: application/json',
+            'Content-Length: ' . strlen($payload),
+            'Authorization: Bearer ' . trim($apiToken)
+        ];
+        
+        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+        
+        // Настройка прокси
+        if ($proxies) {
+            $proxy = getRandomProxy($proxies);
+            if ($proxy && preg_match('/^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):(\d+)@([^:@]+):(.+)$/', $proxy, $matches)) {
+                $proxyIp = $matches[1];
+                $proxyPort = $matches[2];
+                $proxyLogin = $matches[3];
+                $proxyPass = $matches[4];
+                
+                curl_setopt($ch, CURLOPT_PROXY, "$proxyIp:$proxyPort");
+                curl_setopt($ch, CURLOPT_PROXYUSERPWD, "$proxyLogin:$proxyPass");
+                curl_setopt($ch, CURLOPT_PROXYTYPE, CURLPROXY_HTTP);
+                
+                logAction($pdo, $userId, "Using Proxy (AI Labyrinth)", "Proxy: $proxyIp:$proxyPort, Domain: {$domain['domain']}");
+            }
+        }
+        
+        $response = curl_exec($ch);
+        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlError = curl_error($ch);
+        curl_close($ch);
+        
+        if ($curlError) {
+            logAction($pdo, $userId, "AI Labyrinth cURL Error", "Domain: {$domain['domain']}, Error: $curlError");
+            return [
+                'success' => false,
+                'error' => 'cURL Error: ' . $curlError,
+                'domain_id' => $domain['id'],
+                'domain' => $domain['domain']
+            ];
+        }
+        
+        $result = json_decode($response, true);
+        
+        // Логируем ответ
+        logAction($pdo, $userId, "AI Labyrinth API Response", 
+            "Domain: {$domain['domain']}, HTTP Code: $httpCode, Success: " . (isset($result['success']) ? ($result['success'] ? 'true' : 'false') : 'unknown') .
+            ", Response: " . substr($response, 0, 500));
+        
+        if ($httpCode === 200 && isset($result['success']) && $result['success']) {
+            $crawlerProtection = $result['result']['crawler_protection'] ?? 'disabled';
+            logAction($pdo, $userId, "AI Labyrinth Change Success", "Domain: {$domain['domain']}, Crawler Protection: $crawlerProtection");
+            
+            return [
+                'success' => true,
+                'message' => "{$domain['domain']}: AI Labyrinth " . ($enableBool ? 'включен' : 'выключен'),
+                'domain_id' => $domain['id'],
+                'domain' => $domain['domain'],
+                'result' => $result['result'] ?? null
+            ];
+        } else {
+            $errorMsg = 'Не удалось изменить AI Labyrinth';
+            $errorDetails = [];
+            
+            if (isset($result['errors']) && is_array($result['errors']) && !empty($result['errors'])) {
+                foreach ($result['errors'] as $err) {
+                    if (is_array($err)) {
+                        $errorDetails[] = ($err['message'] ?? '') . ($err['code'] ? ' (code: ' . $err['code'] . ')' : '');
+                    } else {
+                        $errorDetails[] = (string)$err;
+                    }
+                }
+            }
+            
+            if ($httpCode !== 200) {
+                $errorDetails[] = 'HTTP ' . $httpCode;
+            }
+            
+            if (empty($errorDetails)) {
+                $errorDetails[] = 'Неизвестная ошибка API';
+            }
+            
+            $errorMsg .= ': ' . implode(', ', $errorDetails);
+            
+            logAction($pdo, $userId, "AI Labyrinth Change Failed", "Domain: {$domain['domain']}, Error: $errorMsg");
+            return [
+                'success' => false,
+                'error' => $errorMsg,
+                'domain_id' => $domain['id'],
+                'domain' => $domain['domain'],
+                'http_code' => $httpCode
+            ];
+        }
+        
+    } catch (Exception $e) {
+        logAction($pdo, $userId, "AI Labyrinth Change Exception", "Domain: {$domain['domain']}, Error: " . $e->getMessage());
+        return [
+            'success' => false,
+            'error' => 'Ошибка: ' . $e->getMessage(),
+            'domain_id' => $domain['id'],
+            'domain' => $domain['domain']
+        ];
+    }
+}
+
+function configureCaching($domain) {
+    global $pdo, $userId;
+    
+    if (!$domain['zone_id']) {
+        return ['success' => false, 'error' => 'Zone ID не найден', 'domain_id' => $domain['id']];
+    }
+    
+    try {
+        $proxies = getProxies($pdo, $userId);
+        $zoneId = $domain['zone_id'];
+        
+        logAction($pdo, $userId, "Mass Configure Caching Attempt", "Domain: {$domain['domain']}, Zone: $zoneId");
+        
+        // Определяем базовый URL (с протоколом)
+        $baseUrl = $domain['domain'];
+        $domainPattern = "*{$baseUrl}";
+        
+        // Паттерны для правил
+        $patterns = [
+            'assets' => "{$domainPattern}/assets/*",
+            'js' => "{$domainPattern}/js/*",
+            'build' => "{$domainPattern}/build/*"
+        ];
+        
+        // Настройки кеширования
+        $browserCacheTTL = 86400; // 1 день в секундах
+        $edgeCacheTTL = 604800; // 7 дней в секундах
+        
+        $createdRules = [];
+        $failedRules = [];
+        $priority = 1;
+        
+        // Создаем 3 правила для каждого паттерна
+        foreach ($patterns as $name => $pattern) {
+            $rule = [
+                'targets' => [[
+                    'target' => 'url',
+                    'constraint' => [
+                        'operator' => 'matches',
+                        'value' => $pattern
+                    ]
+                ]],
+                'actions' => [
+                    [
+                        'id' => 'browser_cache_ttl',
+                        'value' => $browserCacheTTL
+                    ],
+                    [
+                        'id' => 'cache_level',
+                        'value' => 'cache_everything'
+                    ],
+                    [
+                        'id' => 'edge_cache_ttl',
+                        'value' => $edgeCacheTTL
+                    ]
+                ],
+                'status' => 'active',
+                'priority' => $priority++
+            ];
+            
+            $resp = cloudflareApiRequestDetailed($pdo, $domain['email'], $domain['api_key'], "zones/$zoneId/pagerules", 'POST', $rule, $proxies, $userId);
+            
+            if ($resp['success']) {
+                $createdRules[] = $name;
+                logAction($pdo, $userId, "Mass Configure Caching Rule Created", "Domain: {$domain['domain']}, Pattern: $pattern, Rule: $name");
+            } else {
+                $err = "Не удалось создать правило для $name";
+                if (!empty($resp['api_errors'])) {
+                    $err .= ': ' . implode(', ', array_map(fn($e) => ($e['code'] ?? '?') . ' ' . ($e['message'] ?? 'unknown'), $resp['api_errors']));
+                }
+                $failedRules[] = $err;
+                logAction($pdo, $userId, "Mass Configure Caching Rule Failed", "Domain: {$domain['domain']}, Pattern: $pattern, Error: $err");
+            }
+            
+            // Небольшая задержка между запросами
+            usleep(200000); // 0.2 секунды
+        }
+        
+        if (count($createdRules) > 0) {
+            $message = "{$domain['domain']}: Создано правил: " . count($createdRules) . " из " . count($patterns);
+            if (count($failedRules) > 0) {
+                $message .= ". Ошибки: " . implode('; ', $failedRules);
+            }
+            
+            logAction($pdo, $userId, "Mass Configure Caching Success", "Domain: {$domain['domain']}, Created: " . implode(', ', $createdRules));
+            
+            return [
+                'success' => true,
+                'message' => $message,
+                'domain_id' => $domain['id'],
+                'domain' => $domain['domain'],
+                'zone_id' => $zoneId,
+                'created_rules' => $createdRules,
+                'failed_rules' => $failedRules
+            ];
+        } else {
+            $err = 'Не удалось создать ни одно правило: ' . implode('; ', $failedRules);
+            logAction($pdo, $userId, "Mass Configure Caching Failed", "Domain: {$domain['domain']}, Error: $err");
+            return ['success' => false, 'error' => $err, 'domain_id' => $domain['id']];
+        }
+        
+    } catch (Exception $e) {
+        logAction($pdo, $userId, "Mass Configure Caching Exception", "Domain: {$domain['domain']}, Error: " . $e->getMessage());
+        return ['success' => false, 'error' => 'Ошибка API: ' . $e->getMessage(), 'domain_id' => $domain['id']];
+    }
+}
+
 function deleteDomainFromMass($domain) {
     global $pdo, $userId;
     
@@ -476,9 +1069,14 @@ function deleteDomainFromMass($domain) {
             <h2 class="fw-bold mb-1">Массовые операции</h2>
             <p class="text-muted mb-0">Управление настройками для множества доменов</p>
         </div>
-        <a href="dashboard.php" class="btn btn-outline-secondary">
-            <i class="fas fa-arrow-left me-2"></i>Назад
-        </a>
+        <div class="d-flex gap-2">
+            <a href="documentation.php" class="btn btn-outline-info" target="_blank">
+                <i class="fas fa-question-circle me-2"></i>Помощь
+            </a>
+            <a href="dashboard.php" class="btn btn-outline-secondary">
+                <i class="fas fa-arrow-left me-2"></i>Назад
+            </a>
+        </div>
     </div>
 
     <!-- Статистика -->
@@ -577,9 +1175,10 @@ function deleteDomainFromMass($domain) {
                         </div>
                     </div>
                     
-                    <!-- Фильтр по IP -->
-                    <div class="mb-3">
-                        <select id="filterByIP" class="form-select form-select-sm" onchange="filterDomainsByIP()">
+                    <!-- Фильтры -->
+                    <div class="mb-2">
+                        <label class="form-label small text-muted">Фильтр по IP</label>
+                        <select id="filterByIP" class="form-select form-select-sm" onchange="applyFilters()">
                             <option value="">Все IP адреса</option>
                             <?php foreach ($uniqueIPs as $ip):
                                 $ipCount = count(array_filter($domains, fn($d) => $d['dns_ip'] === $ip));
@@ -591,18 +1190,75 @@ function deleteDomainFromMass($domain) {
                         </select>
                     </div>
                     
+                    <div class="mb-2">
+                        <label class="form-label small text-muted">Фильтр по группе</label>
+                        <select id="filterByGroup" class="form-select form-select-sm" onchange="applyFilters()">
+                            <option value="">Все группы</option>
+                            <?php foreach ($groups as $group): ?>
+                                <option value="<?php echo $group['id']; ?>">
+                                    <?php echo htmlspecialchars($group['name']); ?>
+                                </option>
+                            <?php endforeach; ?>
+                            <option value="none">Без группы</option>
+                        </select>
+                    </div>
+                    
+                    <div class="mb-2">
+                        <label class="form-label small text-muted">Фильтр по SSL</label>
+                        <select id="filterBySSL" class="form-select form-select-sm" onchange="applyFilters()">
+                            <option value="">Все режимы SSL</option>
+                            <option value="off">Off</option>
+                            <option value="flexible">Flexible</option>
+                            <option value="full">Full</option>
+                            <option value="strict">Full (Strict)</option>
+                        </select>
+                    </div>
+                    
+                    <div class="mb-3">
+                        <label class="form-label small text-muted">Фильтр по API аккаунту</label>
+                        <select id="filterByAccount" class="form-select form-select-sm" onchange="applyFilters()">
+                            <option value="">Все аккаунты</option>
+                            <?php
+                            // Получаем уникальные аккаунты
+                            $accountsStmt = $pdo->prepare("
+                                SELECT DISTINCT cc.id, cc.email 
+                                FROM cloudflare_credentials cc
+                                JOIN cloudflare_accounts ca ON ca.account_id = cc.id
+                                WHERE ca.user_id = ?
+                                ORDER BY cc.email
+                            ");
+                            $accountsStmt->execute([$userId]);
+                            $uniqueAccounts = $accountsStmt->fetchAll();
+                            foreach ($uniqueAccounts as $acc):
+                                $accCount = count(array_filter($domains, fn($d) => $d['email'] === $acc['email']));
+                            ?>
+                                <option value="<?php echo htmlspecialchars($acc['email']); ?>">
+                                    <?php echo htmlspecialchars($acc['email']); ?> (<?php echo $accCount; ?>)
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    
                     <div class="flex-grow-1 overflow-auto" style="max-height: 450px;">
                         <?php foreach ($domains as $domain): ?>
-                            <div class="form-check mb-2 border-bottom pb-2 domain-item" data-ip="<?php echo htmlspecialchars($domain['dns_ip'] ?? ''); ?>">
+                            <div class="form-check mb-2 border-bottom pb-2 domain-item" 
+                                 data-ip="<?php echo htmlspecialchars($domain['dns_ip'] ?? ''); ?>"
+                                 data-group="<?php echo htmlspecialchars($domain['group_id'] ?? 'none'); ?>"
+                                 data-ssl="<?php echo htmlspecialchars($domain['ssl_mode'] ?? ''); ?>"
+                                 data-account="<?php echo htmlspecialchars($domain['email'] ?? ''); ?>">
                                 <input class="form-check-input domain-checkbox" type="checkbox"
                                        value="<?php echo $domain['id']; ?>"
                                        id="domain-<?php echo $domain['id']; ?>"
-                                       data-ip="<?php echo htmlspecialchars($domain['dns_ip'] ?? ''); ?>">
+                                       data-ip="<?php echo htmlspecialchars($domain['dns_ip'] ?? ''); ?>"
+                                       data-group="<?php echo htmlspecialchars($domain['group_id'] ?? 'none'); ?>"
+                                       data-ssl="<?php echo htmlspecialchars($domain['ssl_mode'] ?? ''); ?>"
+                                       data-account="<?php echo htmlspecialchars($domain['email'] ?? ''); ?>">
                                 <label class="form-check-label w-100" for="domain-<?php echo $domain['id']; ?>">
                                     <div class="fw-bold"><?php echo htmlspecialchars($domain['domain']); ?></div>
                                     <small class="text-muted d-block">
                                         <?php echo htmlspecialchars($domain['group_name'] ?? 'Без группы'); ?>
                                         • <span class="badge bg-secondary"><?php echo htmlspecialchars($domain['dns_ip'] ?? '—'); ?></span>
+                                        • <span class="badge bg-info"><?php echo htmlspecialchars($domain['ssl_mode'] ?? 'N/A'); ?></span>
                                     </small>
                                 </label>
                             </div>
@@ -693,6 +1349,132 @@ function deleteDomainFromMass($domain) {
                                 <i class="fas fa-check me-2"></i>Изменить
                             </button>
                         </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Кеш и оптимизация -->
+            <div class="card mb-4">
+                <div class="card-header bg-light">
+                    <h5 class="mb-0 text-info"><i class="fas fa-rocket me-2"></i>Кеш и оптимизация</h5>
+                </div>
+                <div class="card-body">
+                    <div class="row g-3 mb-3">
+                        <div class="col-md-8">
+                            <label class="form-label">Очистка кеша</label>
+                            <p class="small text-muted mb-0">Очистить весь кеш для выбранных доменов</p>
+                        </div>
+                        <div class="col-md-4 d-flex align-items-center">
+                            <button class="btn btn-info w-100" onclick="clearCache()">
+                                <i class="fas fa-broom me-2"></i>Очистить
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <div class="row g-3 mb-3">
+                        <div class="col-12">
+                            <button class="btn btn-primary w-100" onclick="setupPageRules()">
+                                <i class="fas fa-cog me-2"></i>Настроить кеширование (3 правила)
+                            </button>
+                            <small class="text-muted d-block mt-2">
+                                <i class="fas fa-info-circle me-1"></i>
+                                Создаст 3 оптимизированных правила для /assets/*, /js/*, /build/*
+                            </small>
+                        </div>
+                    </div>
+                    
+                    <hr class="my-3">
+                    
+                    <div class="row g-3">
+                        <div class="col-md-8">
+                            <label class="form-label">Одиночное правило</label>
+                            <select id="pageRuleType" class="form-select" onchange="togglePageRuleConfig()">
+                                <option value="cache_everything">Cache Everything</option>
+                                <option value="force_https">Force HTTPS Redirect</option>
+                                <option value="browser_cache_ttl">Browser Cache TTL</option>
+                                <option value="security_level">Security Level</option>
+                            </select>
+                        </div>
+                        <div class="col-md-4 d-flex align-items-end">
+                            <button class="btn btn-info w-100" onclick="createPageRules()">
+                                <i class="fas fa-plus me-2"></i>Создать
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <!-- Advanced Configuration -->
+                    <div id="browserCacheConfig" class="row g-3 mt-2" style="display: none;">
+                        <div class="col-12">
+                            <label class="form-label">Browser Cache TTL (секунды)</label>
+                            <select id="browserCacheTTL" class="form-select">
+                                <option value="1800">30 минут</option>
+                                <option value="3600">1 час</option>
+                                <option value="7200">2 часа</option>
+                                <option value="14400" selected>4 часа</option>
+                                <option value="28800">8 часов</option>
+                                <option value="43200">12 часов</option>
+                                <option value="86400">1 день</option>
+                                <option value="604800">1 неделя</option>
+                                <option value="2592000">1 месяц</option>
+                            </select>
+                        </div>
+                    </div>
+                    
+                    <div id="securityLevelConfig" class="row g-3 mt-2" style="display: none;">
+                        <div class="col-12">
+                            <label class="form-label">Security Level</label>
+                            <select id="securityLevel" class="form-select">
+                                <option value="off">Off</option>
+                                <option value="essentially_off">Essentially Off</option>
+                                <option value="low">Low</option>
+                                <option value="medium" selected>Medium</option>
+                                <option value="high">High</option>
+                                <option value="under_attack">Under Attack</option>
+                            </select>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Безопасность и защита от ботов -->
+            <div class="card mb-4 border-warning">
+                <div class="card-header bg-warning text-dark">
+                    <h5 class="mb-0"><i class="fas fa-shield-alt me-2"></i>Безопасность и защита от ботов</h5>
+                </div>
+                <div class="card-body">
+                    <div class="row g-3 mb-3">
+                        <div class="col-md-8">
+                            <label class="form-label">Bot Fight Mode</label>
+                            <select id="botFightMode" class="form-select">
+                                <option value="1">Включить</option>
+                                <option value="0">Выключить</option>
+                            </select>
+                        </div>
+                        <div class="col-md-4 d-flex align-items-end">
+                            <button class="btn btn-warning text-dark w-100" onclick="setBotFightMode()">
+                                <i class="fas fa-robot me-2"></i>Применить
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <div class="row g-3">
+                        <div class="col-md-8">
+                            <label class="form-label">AI Labyrinth (Block AI Bots)</label>
+                            <select id="aiLabyrinth" class="form-select">
+                                <option value="1">Включить</option>
+                                <option value="0">Выключить</option>
+                            </select>
+                        </div>
+                        <div class="col-md-4 d-flex align-items-end">
+                            <button class="btn btn-warning text-dark w-100" onclick="setAILabyrinth()">
+                                <i class="fas fa-brain me-2"></i>Применить
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <div class="alert alert-info mt-3 mb-0">
+                        <i class="fas fa-info-circle me-2"></i>
+                        <strong>Примечание:</strong> Bot Fight Mode и AI Labyrinth требуют соответствующего плана Cloudflare
                     </div>
                 </div>
             </div>
@@ -883,23 +1665,100 @@ function deleteDomainFromMass($domain) {
     function changeHTTPS() { performOperation('change_https', { always_use_https: document.getElementById('httpsMode').value }); }
     function changeTLS() { performOperation('change_tls', { min_tls_version: document.getElementById('tlsVersion').value }); }
     
+    function clearCache() {
+        if (!confirm('Очистить кеш для выбранных доменов?')) return;
+        performOperation('clear_cache');
+    }
+    
+    function createPageRules() {
+        const ruleType = document.getElementById('pageRuleType').value;
+        const params = { rule_type: ruleType };
+        
+        // Add advanced configuration if needed
+        if (ruleType === 'browser_cache_ttl') {
+            params.browser_cache_ttl = document.getElementById('browserCacheTTL').value;
+        } else if (ruleType === 'security_level') {
+            params.security_level = document.getElementById('securityLevel').value;
+        }
+        
+        if (!confirm(`Создать Page Rule "${ruleType}" для выбранных доменов?`)) return;
+        performOperation('create_page_rule', params);
+    }
+    
+    function setupPageRules() {
+        const domains = getSelectedDomains();
+        if (!domains.length) {
+            alert('Выберите домены');
+            return;
+        }
+        
+        const message = `Настроить кеширование для ${domains.length} доменов?\n\n` +
+                       `Будет создано 3 Page Rules для каждого домена:\n` +
+                       `- /assets/* (Browser: 1 день, Edge: 7 дней)\n` +
+                       `- /js/* (Browser: 1 день, Edge: 7 дней)\n` +
+                       `- /build/* (Browser: 1 день, Edge: 7 дней)\n\n` +
+                       `⚠️ Убедитесь, что у доменов достаточно свободных Page Rules!`;
+        
+        if (!confirm(message)) return;
+        
+        performOperation('setup_page_rules');
+    }
+    
+    function setBotFightMode() {
+        const enable = document.getElementById('botFightMode').value;
+        const action = enable === '1' ? 'включить' : 'выключить';
+        if (!confirm(`${action} Bot Fight Mode для выбранных доменов?`)) return;
+        performOperation('bot_fight_mode', { enable: enable });
+    }
+    
+    function setAILabyrinth() {
+        const enable = document.getElementById('aiLabyrinth').value;
+        const action = enable === '1' ? 'включить' : 'выключить';
+        if (!confirm(`${action} AI Labyrinth для выбранных доменов?`)) return;
+        performOperation('ai_labyrinth', { enable: enable });
+    }
+    
     function deleteSelectedDomains() {
         if (confirm('Удалить выбранные домены?')) performOperation('delete_domain');
     }
 
-    // Фильтрация доменов по IP
-    function filterDomainsByIP() {
+    // Фильтрация доменов
+    function applyFilters() {
         const filterIP = document.getElementById('filterByIP').value;
+        const filterGroup = document.getElementById('filterByGroup').value;
+        const filterSSL = document.getElementById('filterBySSL').value;
+        const filterAccount = document.getElementById('filterByAccount').value;
         const items = document.querySelectorAll('.domain-item');
         
         items.forEach(item => {
             const itemIP = item.dataset.ip;
-            if (!filterIP || itemIP === filterIP) {
-                item.style.display = '';
-            } else {
-                item.style.display = 'none';
-            }
+            const itemGroup = item.dataset.group;
+            const itemSSL = item.dataset.ssl;
+            const itemAccount = item.dataset.account;
+            
+            let show = true;
+            
+            if (filterIP && itemIP !== filterIP) show = false;
+            if (filterGroup && itemGroup !== filterGroup) show = false;
+            if (filterSSL && itemSSL !== filterSSL) show = false;
+            if (filterAccount && itemAccount !== filterAccount) show = false;
+            
+            item.style.display = show ? '' : 'none';
         });
+        
+        updateSelectedCount();
+    }
+    
+    // Обратная совместимость
+    function filterDomainsByIP() {
+        applyFilters();
+    }
+    
+    // Toggle page rule configuration
+    function togglePageRuleConfig() {
+        const ruleType = document.getElementById('pageRuleType').value;
+        document.getElementById('browserCacheConfig').style.display = ruleType === 'browser_cache_ttl' ? '' : 'none';
+        document.getElementById('securityLevelConfig').style.display = ruleType === 'security_level' ? '' : 'none';
     }
 
     // Выбрать все домены с определенным IP

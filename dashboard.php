@@ -167,6 +167,10 @@ function getDomainStatusInfo($status, $httpCode = null) {
             <p class="text-muted mb-0">Обзор ваших доменов и статусов</p>
         </div>
         <div class="d-flex gap-2">
+            <a href="mass_operations.php" class="btn btn-secondary">
+                <i class="fas fa-layer-group me-2"></i>Массовые операции
+            </a>
+            
             <!-- Dropdown для управления группами -->
             <div class="dropdown">
                 <button class="btn btn-warning dropdown-toggle" type="button" data-bs-toggle="dropdown">

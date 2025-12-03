@@ -74,6 +74,11 @@ $currentPage = basename($_SERVER['PHP_SELF']);
         <!-- Settings -->
         <div class="sidebar-heading">Настройки</div>
         
+        <a href="<?php echo BASE_PATH; ?>api_tokens.php" class="sidebar-link <?php echo $currentPage == 'api_tokens.php' ? 'active' : ''; ?>">
+            <i class="fas fa-key"></i>
+            <span>API Tokens</span>
+        </a>
+        
         <a href="<?php echo BASE_PATH; ?>proxies.php" class="sidebar-link <?php echo $currentPage == 'proxies.php' ? 'active' : ''; ?>">
             <i class="fas fa-server"></i>
             <span>Прокси</span>
