@@ -1175,11 +1175,18 @@ function deleteDomainFromMass($domain) {
                         </div>
                     </div>
                     
+                    <!-- Search -->
+                    <div class="mb-3">
+                        <div class="input-group input-group-sm">
+                            <span class="input-group-text"><i class="fas fa-search"></i></span>
+                            <input type="text" id="searchDomain" class="form-control form-control-sm" placeholder="Поиск домена..." onkeyup="applyFilters()">
+                        </div>
+                    </div>
+                    
                     <!-- Фильтры -->
                     <div class="mb-2">
-                        <label class="form-label small text-muted">Фильтр по IP</label>
                         <select id="filterByIP" class="form-select form-select-sm" onchange="applyFilters()">
-                            <option value="">Все IP адреса</option>
+                            <option value="">🌐 Все IP</option>
                             <?php foreach ($uniqueIPs as $ip):
                                 $ipCount = count(array_filter($domains, fn($d) => $d['dns_ip'] === $ip));
                             ?>
@@ -1191,9 +1198,8 @@ function deleteDomainFromMass($domain) {
                     </div>
                     
                     <div class="mb-2">
-                        <label class="form-label small text-muted">Фильтр по группе</label>
                         <select id="filterByGroup" class="form-select form-select-sm" onchange="applyFilters()">
-                            <option value="">Все группы</option>
+                            <option value="">📁 Все группы</option>
                             <?php foreach ($groups as $group): ?>
                                 <option value="<?php echo $group['id']; ?>">
                                     <?php echo htmlspecialchars($group['name']); ?>
@@ -1204,20 +1210,18 @@ function deleteDomainFromMass($domain) {
                     </div>
                     
                     <div class="mb-2">
-                        <label class="form-label small text-muted">Фильтр по SSL</label>
                         <select id="filterBySSL" class="form-select form-select-sm" onchange="applyFilters()">
-                            <option value="">Все режимы SSL</option>
+                            <option value="">🔒 Все SSL</option>
                             <option value="off">Off</option>
                             <option value="flexible">Flexible</option>
                             <option value="full">Full</option>
-                            <option value="strict">Full (Strict)</option>
+                            <option value="strict">Strict</option>
                         </select>
                     </div>
                     
-                    <div class="mb-3">
-                        <label class="form-label small text-muted">Фильтр по API аккаунту</label>
+                    <div class="mb-2">
                         <select id="filterByAccount" class="form-select form-select-sm" onchange="applyFilters()">
-                            <option value="">Все аккаунты</option>
+                            <option value="">👤 Все аккаунты</option>
                             <?php
                             // Получаем уникальные аккаунты
                             $accountsStmt = $pdo->prepare("
@@ -1239,7 +1243,13 @@ function deleteDomainFromMass($domain) {
                         </select>
                     </div>
                     
-                    <div class="flex-grow-1 overflow-auto" style="max-height: 450px;">
+                    <div class="mb-3">
+                        <button class="btn btn-sm btn-outline-secondary w-100" onclick="clearFilters()">
+                            <i class="fas fa-times me-1"></i>Сбросить
+                        </button>
+                    </div>
+                    
+                    <div class="flex-grow-1 overflow-auto" style="max-height:600px;">
                         <?php foreach ($domains as $domain): ?>
                             <div class="form-check mb-2 border-bottom pb-2 domain-item" 
                                  data-ip="<?php echo htmlspecialchars($domain['dns_ip'] ?? ''); ?>"
@@ -1724,11 +1734,14 @@ function deleteDomainFromMass($domain) {
 
     // Фильтрация доменов
     function applyFilters() {
+        const searchText = document.getElementById('searchDomain').value.toLowerCase();
         const filterIP = document.getElementById('filterByIP').value;
         const filterGroup = document.getElementById('filterByGroup').value;
         const filterSSL = document.getElementById('filterBySSL').value;
         const filterAccount = document.getElementById('filterByAccount').value;
         const items = document.querySelectorAll('.domain-item');
+        
+        let visibleCount = 0;
         
         items.forEach(item => {
             const itemIP = item.dataset.ip;
@@ -1736,17 +1749,35 @@ function deleteDomainFromMass($domain) {
             const itemSSL = item.dataset.ssl;
             const itemAccount = item.dataset.account;
             
+            // Get domain text from label
+            const domainText = item.querySelector('.fw-bold')?.textContent.toLowerCase() || '';
+            
             let show = true;
             
+            // Search filter
+            if (searchText && !domainText.includes(searchText)) show = false;
+            
+            // Dropdown filters
             if (filterIP && itemIP !== filterIP) show = false;
             if (filterGroup && itemGroup !== filterGroup) show = false;
             if (filterSSL && itemSSL !== filterSSL) show = false;
             if (filterAccount && itemAccount !== filterAccount) show = false;
             
             item.style.display = show ? '' : 'none';
+            if (show) visibleCount++;
         });
         
         updateSelectedCount();
+    }
+    
+    // Сброс всех фильтров
+    function clearFilters() {
+        document.getElementById('searchDomain').value = '';
+        document.getElementById('filterByIP').value = '';
+        document.getElementById('filterByGroup').value = '';
+        document.getElementById('filterBySSL').value = '';
+        document.getElementById('filterByAccount').value = '';
+        applyFilters();
     }
     
     // Обратная совместимость
